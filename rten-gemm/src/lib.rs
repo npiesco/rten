@@ -39,20 +39,6 @@ use tiles::OutputTiles;
 
 pub type GemmResult<T = ()> = Result<T, GemmError>;
 
-/// Maximum bytes for a depth block (KC dimension).
-///
-/// Chosen so that `KC * NR * sizeof(T)` fits in L1d cache.
-/// For AVX2 f32 (NR=16): KC = 2048/4 = 512, panel = 512×16×4 = 32KB.
-/// Modern Intel/AMD L1d is 32–48KB, so this fits comfortably.
-pub(crate) const DEPTH_BLOCK_BYTES: usize = 1024;
-
-/// Maximum rows for a row block (MC dimension).
-///
-/// Chosen so that `MC * KC * sizeof(T)` fits in L2 cache.
-/// For f32 with KC=512: 128×512×4 = 256KB. Modern P-core L2 is 1.25–2MB.
-/// Setting MC=128 avoids splitting typical transformer seq_len=128.
-pub(crate) const ROW_BLOCK_MAX: usize = 64;
-
 /// Left-hand or "A" input for a GEMM operation.
 #[derive(Copy, Clone)]
 pub enum GemmInputA<'a, T> {
@@ -281,14 +267,6 @@ impl<LhsT: GemmInT, RhsT: GemmInT, OutT: GemmOutT> GemmExecutor<LhsT, RhsT, OutT
         b: GemmInputB<RhsT>,
         opts: GemmOptions<LhsT, RhsT, OutT>,
     ) -> GemmResult {
-        // Validate dimensions before any dispatch.
-        if a.cols() != b.rows() {
-            return Err(GemmError::KSizeMismatch);
-        }
-        if out_data.len() != a.rows() * b.cols() {
-            return Err(GemmError::OutputSizeMismatch);
-        }
-
         let GemmOptions {
             alpha,
             beta,
@@ -648,9 +626,9 @@ impl Default for GemmExecutor<u8, i8, i32> {
 ///
 /// This is chosen such that a `depth_block_size * nr` panel of B fits in the L1
 /// cache, and can be reused in the loop over row tiles within each row block.
-/// On AVX2 with f32 GEMM for example, NR=16 so `512 * 16 * 4 = 32KB`.
+/// On AVX2 with f32 GEMM for example, NR=16 so `256 * 16 * 4 = 16KB`.
 fn depth_block_size<RhsT>(a_cols: usize, min_size: Option<usize>) -> usize {
-    let max = DEPTH_BLOCK_BYTES / size_of::<RhsT>();
+    let max = 1024 / size_of::<RhsT>();
     max.min(a_cols).max(min_size.unwrap_or(0))
 }
 
@@ -681,7 +659,7 @@ fn col_block_size(b_cols: usize, nr: usize) -> usize {
 /// depth_block_size` fits in the L2 cache. This is then reused for each
 /// column tile that is visited within a block.
 fn row_block_size(a_rows: usize, mr: usize) -> usize {
-    ROW_BLOCK_MAX.min(a_rows).next_multiple_of(mr)
+    64.min(a_rows).next_multiple_of(mr)
 }
 
 /// Compute a vector-matrix product.

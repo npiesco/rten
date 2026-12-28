@@ -1113,10 +1113,11 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
         };
 
         let new_data_len = new_layout.min_data_len();
+        self.layout = new_layout;
 
         // Fast path for the case where we can avoid initializing new elements
         // before copying the data.
-        if new_layout.is_contiguous() && self.data.len() + other.len() == new_data_len {
+        if self.layout.is_contiguous() && self.data.len() + other.len() == new_data_len {
             let added = new_data_len - self.data.len();
             other.copy_into_slice(&mut self.data.spare_capacity_mut()[..added]);
 
@@ -1126,12 +1127,8 @@ impl<T, L: Clone + Layout> TensorBase<Vec<T>, L> {
                 self.data.set_len(new_data_len);
             }
 
-            self.layout = new_layout;
-
             return Ok(());
         }
-
-        self.layout = new_layout;
 
         // Initialize new capacity if needed.
         if self.data.len() < new_data_len {
@@ -2215,22 +2212,21 @@ impl<S: Storage, L: Layout + MatrixLayout> MatrixLayout for TensorBase<S, L> {
     }
 }
 
-impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
-    type Elem = S::Elem;
+impl<T, S: Storage<Elem = T>, L: Layout + Clone> AsView for TensorBase<S, L> {
+    type Elem = T;
     type Layout = L;
 
-    fn iter(&self) -> Iter<'_, S::Elem> {
+    fn iter(&self) -> Iter<'_, T> {
         self.view().iter()
     }
 
-    fn copy_into_slice<'a>(&self, dest: &'a mut [MaybeUninit<S::Elem>]) -> &'a [S::Elem]
+    fn copy_into_slice<'a>(&self, dest: &'a mut [MaybeUninit<T>]) -> &'a [T]
     where
-        S::Elem: Copy,
+        T: Copy,
     {
         if let Some(data) = self.data() {
             // Safety: `[T]` and `[MaybeUninit<T>]` have same layout.
-            let src_uninit =
-                unsafe { std::mem::transmute::<&[S::Elem], &[MaybeUninit<S::Elem>]>(data) };
+            let src_uninit = unsafe { std::mem::transmute::<&[T], &[MaybeUninit<T>]>(data) };
             dest.copy_from_slice(src_uninit);
             // Safety: `copy_from_slice` initializes the whole slice or panics
             // if there is a length mismatch.
@@ -2307,7 +2303,7 @@ impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
         self.layout.move_axis(from, to);
     }
 
-    fn view(&self) -> TensorBase<ViewData<'_, S::Elem>, L> {
+    fn view(&self) -> TensorBase<ViewData<'_, T>, L> {
         TensorBase {
             data: self.data.view(),
             layout: self.layout.clone(),
@@ -2324,7 +2320,7 @@ impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
         })
     }
 
-    unsafe fn get_unchecked<I: AsIndex<L>>(&self, index: I) -> &S::Elem {
+    unsafe fn get_unchecked<I: AsIndex<L>>(&self, index: I) -> &T {
         let offset = self.layout.offset_unchecked(index.as_index());
         unsafe { self.data.get_unchecked(offset) }
     }
@@ -2336,16 +2332,16 @@ impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
         self.layout = self.layout.permuted(order);
     }
 
-    fn to_vec(&self) -> Vec<S::Elem>
+    fn to_vec(&self) -> Vec<T>
     where
-        S::Elem: Clone,
+        T: Clone,
     {
         self.to_vec_in(GlobalAlloc::new())
     }
 
-    fn to_vec_in<A: Alloc>(&self, alloc: A) -> Vec<S::Elem>
+    fn to_vec_in<A: Alloc>(&self, alloc: A) -> Vec<T>
     where
-        S::Elem: Clone,
+        T: Clone,
     {
         let len = self.len();
         let mut buf = alloc.alloc(len);
@@ -2364,7 +2360,7 @@ impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
 
     fn to_shape<SH: IntoLayout>(&self, shape: SH) -> TensorBase<Vec<Self::Elem>, SH::Layout>
     where
-        S::Elem: Clone,
+        T: Clone,
     {
         TensorBase {
             data: self.to_vec(),
@@ -2383,7 +2379,7 @@ impl<S: Storage, L: Layout + Clone> AsView for TensorBase<S, L> {
     }
 }
 
-impl<S: Storage, const N: usize> TensorBase<S, NdLayout<N>> {
+impl<T, S: Storage<Elem = T>, const N: usize> TensorBase<S, NdLayout<N>> {
     /// Load an array of `M` elements from successive entries of a tensor along
     /// the `dim` axis.
     ///
@@ -2392,12 +2388,12 @@ impl<S: Storage, const N: usize> TensorBase<S, NdLayout<N>> {
     ///
     /// Panics if any of the array indices are out of bounds.
     #[inline]
-    pub fn get_array<const M: usize>(&self, base: [usize; N], dim: usize) -> [S::Elem; M]
+    pub fn get_array<const M: usize>(&self, base: [usize; N], dim: usize) -> [T; M]
     where
-        S::Elem: Copy + Default,
+        T: Copy + Default,
     {
         let offsets: [usize; M] = array_offsets(&self.layout, base, dim);
-        let mut result = [S::Elem::default(); M];
+        let mut result = [T::default(); M];
         for i in 0..M {
             // Safety: `array_offsets` returns valid offsets
             result[i] = unsafe { *self.data.get_unchecked(offsets[i]) };
@@ -2555,15 +2551,15 @@ fn array_offsets<const N: usize, const M: usize>(
     offsets
 }
 
-impl<S: StorageMut, const N: usize> TensorBase<S, NdLayout<N>> {
+impl<T, S: StorageMut<Elem = T>, const N: usize> TensorBase<S, NdLayout<N>> {
     /// Store an array of `M` elements into successive entries of a tensor along
     /// the `dim` axis.
     ///
     /// See [`TensorBase::get_array`] for more details.
     #[inline]
-    pub fn set_array<const M: usize>(&mut self, base: [usize; N], dim: usize, values: [S::Elem; M])
+    pub fn set_array<const M: usize>(&mut self, base: [usize; N], dim: usize, values: [T; M])
     where
-        S::Elem: Copy,
+        T: Copy,
     {
         let offsets: [usize; M] = array_offsets(&self.layout, base, dim);
 
@@ -2574,27 +2570,27 @@ impl<S: StorageMut, const N: usize> TensorBase<S, NdLayout<N>> {
     }
 }
 
-impl<S: Storage> TensorBase<S, NdLayout<1>> {
+impl<T, S: Storage<Elem = T>> TensorBase<S, NdLayout<1>> {
     /// Convert this vector to a static array of length `M`.
     ///
     /// Panics if the length of this vector is not M.
     #[inline]
-    pub fn to_array<const M: usize>(&self) -> [S::Elem; M]
+    pub fn to_array<const M: usize>(&self) -> [T; M]
     where
-        S::Elem: Copy + Default,
+        T: Copy + Default,
     {
         self.get_array([0], 0)
     }
 }
 
-impl<S: StorageMut> TensorBase<S, NdLayout<1>> {
+impl<T, S: StorageMut<Elem = T>> TensorBase<S, NdLayout<1>> {
     /// Fill this vector with values from a static array of length `M`.
     ///
     /// Panics if the length of this vector is not M.
     #[inline]
-    pub fn assign_array<const M: usize>(&mut self, values: [S::Elem; M])
+    pub fn assign_array<const M: usize>(&mut self, values: [T; M])
     where
-        S::Elem: Copy + Default,
+        T: Copy + Default,
     {
         self.set_array([0], 0, values)
     }
@@ -2681,7 +2677,7 @@ impl<T, S: StorageMut<Elem = T>, L: TrustedLayout, I: AsIndex<L>> IndexMut<I> fo
     }
 }
 
-impl<S: Storage + Clone, L: Layout + Clone> Clone for TensorBase<S, L> {
+impl<T, S: Storage<Elem = T> + Clone, L: Layout + Clone> Clone for TensorBase<S, L> {
     fn clone(&self) -> TensorBase<S, L> {
         let data = self.data.clone();
         TensorBase {
@@ -2691,23 +2687,19 @@ impl<S: Storage + Clone, L: Layout + Clone> Clone for TensorBase<S, L> {
     }
 }
 
-impl<S: Storage + Copy, L: Layout + Copy> Copy for TensorBase<S, L> {}
+impl<T, S: Storage<Elem = T> + Copy, L: Layout + Copy> Copy for TensorBase<S, L> {}
 
-impl<S: Storage, L: Layout + Clone, V: AsView<Elem = S::Elem>> PartialEq<V> for TensorBase<S, L>
-where
-    S::Elem: PartialEq,
+impl<T: PartialEq, S: Storage<Elem = T>, L: Layout + Clone, V: AsView<Elem = T>> PartialEq<V>
+    for TensorBase<S, L>
 {
     fn eq(&self, other: &V) -> bool {
         self.shape().iter().eq(other.shape().iter()) && self.iter().eq(other.iter())
     }
 }
 
-impl<S: Storage, L: Layout + Clone> Eq for TensorBase<S, L> where S::Elem: Eq {}
+impl<T: Eq, S: Storage<Elem = T>, L: Layout + Clone> Eq for TensorBase<S, L> {}
 
-impl<S: Storage, L: Layout + Clone> Hash for TensorBase<S, L>
-where
-    S::Elem: Hash,
-{
+impl<T: Hash, S: Storage<Elem = T>, L: Layout + Clone> Hash for TensorBase<S, L> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         for dim in self.shape().iter() {
             dim.hash(state);
@@ -2718,7 +2710,9 @@ where
     }
 }
 
-impl<S: Storage, const N: usize> From<TensorBase<S, NdLayout<N>>> for TensorBase<S, DynLayout> {
+impl<T, S: Storage<Elem = T>, const N: usize> From<TensorBase<S, NdLayout<N>>>
+    for TensorBase<S, DynLayout>
+{
     fn from(tensor: TensorBase<S, NdLayout<N>>) -> Self {
         Self {
             data: tensor.data,
@@ -2727,8 +2721,8 @@ impl<S: Storage, const N: usize> From<TensorBase<S, NdLayout<N>>> for TensorBase
     }
 }
 
-impl<S1: Storage, S2: Storage<Elem = S1::Elem>, const N: usize> TryFrom<TensorBase<S1, DynLayout>>
-    for TensorBase<S2, NdLayout<N>>
+impl<T, S1: Storage<Elem = T>, S2: Storage<Elem = T>, const N: usize>
+    TryFrom<TensorBase<S1, DynLayout>> for TensorBase<S2, NdLayout<N>>
 where
     S1: Into<S2>,
 {
@@ -2836,7 +2830,7 @@ pub struct WeaklyCheckedView<S: Storage, L: Layout> {
     base: TensorBase<S, L>,
 }
 
-impl<S: Storage, L: Layout> Layout for WeaklyCheckedView<S, L> {
+impl<T, S: Storage<Elem = T>, L: Layout> Layout for WeaklyCheckedView<S, L> {
     type Shape<'a>
         = L::Shape<'a>
     where
@@ -2873,9 +2867,8 @@ impl<S: Storage, L: Layout> Layout for WeaklyCheckedView<S, L> {
     }
 }
 
-impl<S: Storage, L: Layout, I: AsIndex<L>> Index<I> for WeaklyCheckedView<S, L> {
-    type Output = S::Elem;
-
+impl<T, S: Storage<Elem = T>, L: Layout, I: AsIndex<L>> Index<I> for WeaklyCheckedView<S, L> {
+    type Output = T;
     fn index(&self, index: I) -> &Self::Output {
         let offset = self.base.layout.offset_unchecked(index.as_index());
         unsafe {
@@ -2885,7 +2878,7 @@ impl<S: Storage, L: Layout, I: AsIndex<L>> Index<I> for WeaklyCheckedView<S, L> 
     }
 }
 
-impl<S: StorageMut, L: Layout, I: AsIndex<L>> IndexMut<I> for WeaklyCheckedView<S, L> {
+impl<T, S: StorageMut<Elem = T>, L: Layout, I: AsIndex<L>> IndexMut<I> for WeaklyCheckedView<S, L> {
     fn index_mut(&mut self, index: I) -> &mut Self::Output {
         let offset = self.base.layout.offset_unchecked(index.as_index());
         unsafe {

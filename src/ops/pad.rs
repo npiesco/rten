@@ -31,71 +31,6 @@ fn crop_amount(pad: i32) -> usize {
     pad.min(0).unsigned_abs() as usize
 }
 
-struct PadRegion {
-    /// Slice items which select the region of the input to use, or `None` for
-    /// the whole input.
-    input_region: Option<Vec<SliceItem>>,
-
-    /// Shape of the padded output.
-    out_shape: Vec<usize>,
-}
-
-/// Calculate the input region and output shape for a [`Pad`] operation.
-fn pad_region(input_shape: &[usize], padding: NdTensorView<i32, 1>) -> Result<PadRegion, OpError> {
-    let ndim = input_shape.len();
-
-    if padding.size(0) != ndim * 2 {
-        return Err(OpError::invalid_value(
-            "padding length should be 2 * input dims",
-        ));
-    }
-
-    let input_region = if padding.iter().any(|pad| *pad < 0) {
-        let mut input_region = Vec::with_capacity(ndim);
-        for (i, size) in input_shape.iter().enumerate() {
-            let crop_start = crop_amount(padding[i]);
-            let crop_end = crop_amount(padding[[ndim + i]]);
-            if crop_start + crop_end > *size {
-                return Err(OpError::invalid_value(
-                    "Negative pads remove more elements than axis contains",
-                ));
-            }
-            input_region.push((crop_start..size - crop_end).into());
-        }
-        Some(input_region)
-    } else {
-        None
-    };
-
-    let out_shape: Vec<_> = input_shape
-        .iter()
-        .enumerate()
-        .map(|(i, size)| {
-            let start_pad = pad_amount(padding[i]);
-            let end_pad = pad_amount(padding[[ndim + i]]);
-            start_pad + size + end_pad - crop_amount(padding[i]) - crop_amount(padding[[ndim + i]])
-        })
-        .collect();
-
-    Ok(PadRegion {
-        input_region,
-        out_shape,
-    })
-}
-
-/// Return slice items which select the region of [`Pad`] output which is not
-/// part of the padding.
-fn non_pad_region(input_shape: &[usize], padding: NdTensorView<i32, 1>) -> Vec<SliceItem> {
-    input_shape
-        .iter()
-        .enumerate()
-        .map(|(i, size)| {
-            let start_pad = pad_amount(padding[i]);
-            (start_pad..start_pad + size).into()
-        })
-        .collect()
-}
-
 pub fn pad<T: Copy + Default + PartialEq>(
     pool: &BufferPool,
     input: TensorView<T>,
@@ -103,18 +38,43 @@ pub fn pad<T: Copy + Default + PartialEq>(
     mode: PadMode,
     const_val: T,
 ) -> Result<Tensor<T>, OpError> {
-    let PadRegion {
-        input_region,
-        out_shape,
-    } = pad_region(input.shape(), padding.view())?;
+    let ndim = input.ndim();
+
+    if padding.size(0) != ndim * 2 {
+        return Err(OpError::invalid_value(
+            "padding length should be 2 * input dims",
+        ));
+    }
 
     // Handle negative padding by cropping the input. The positive padding
     // is then applied to the cropped view.
-    let input = if let Some(crop_region) = input_region {
+    let input = if padding.iter().any(|pad| *pad < 0) {
+        let mut crop_region = Vec::with_capacity(ndim);
+        for (i, size) in input.shape().iter().enumerate() {
+            let crop_start = crop_amount(padding[i]);
+            let crop_end = crop_amount(padding[[ndim + i]]);
+            if crop_start + crop_end > *size {
+                return Err(OpError::invalid_value(
+                    "Negative pads remove more elements than axis contains",
+                ));
+            }
+            crop_region.push((crop_start..size - crop_end).into());
+        }
         input.slice(crop_region.as_slice())
     } else {
         input
     };
+
+    let out_shape: Vec<_> = input
+        .shape()
+        .iter()
+        .enumerate()
+        .map(|(i, size)| {
+            let start_pad = pad_amount(padding[i]);
+            let end_pad = pad_amount(padding[[ndim + i]]);
+            start_pad + size + end_pad
+        })
+        .collect();
 
     // Just copy the tensor if no padding is required.
     if out_shape == input.shape() {
@@ -123,6 +83,16 @@ pub fn pad<T: Copy + Default + PartialEq>(
 
     let output = match mode {
         PadMode::Constant => {
+            let non_pad_region: Vec<SliceItem> = input
+                .shape()
+                .iter()
+                .enumerate()
+                .map(|(i, size)| {
+                    let start_pad = pad_amount(padding[i]);
+                    (start_pad..start_pad + size).into()
+                })
+                .collect();
+
             let mut output = if const_val == T::default() {
                 // Special case zero for platforms that have optimized
                 // instructions for this.
@@ -132,7 +102,7 @@ pub fn pad<T: Copy + Default + PartialEq>(
             };
 
             output
-                .slice_mut(non_pad_region(input.shape(), padding.view()).as_slice())
+                .slice_mut(non_pad_region.as_slice())
                 .copy_from(&input);
             output
         }
