@@ -242,7 +242,7 @@ where
 {
     GemmExecutor::<L, R, O>::kernel_types()
         .into_iter()
-        .filter_map(|kern_type| GemmExecutor::<L, R, O>::with_kernel(kern_type))
+        .filter_map(GemmExecutor::<L, R, O>::with_kernel)
 }
 
 // Simplest possible test case for easy debugging.
@@ -413,6 +413,54 @@ where
 }
 
 #[test]
+fn test_gemm_f32_rounding_is_consistent_across_kernels() {
+    for gemm in all_gemms::<f32, f32, f32>() {
+        for m in [1, 8] {
+            let a = NdTensor::from_data([m, 2], [-1.0, 1.0 + f32::EPSILON].repeat(m));
+            let b = NdTensor::from_data(
+                [2, 33],
+                [vec![1.0; 33], vec![1.0 - f32::EPSILON; 33]].concat(),
+            );
+            for transpose in [false, true] {
+                let transposed = b.transposed().to_tensor();
+                let b = if transpose {
+                    transposed.transposed()
+                } else {
+                    b.view()
+                };
+                let result = run_matmul(a.view(), b, None, Some(&gemm)).unwrap();
+                for (index, value) in result.iter().enumerate() {
+                    assert_eq!(
+                        *value, 0.0,
+                        "matrix product must round multiplication before addition at {index}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_gemm_f32_reduction_order_is_consistent_across_kernels() {
+    let reference = GemmExecutor::<f32>::with_kernel(F32KernelType::Generic).unwrap();
+    let mut rng = XorShiftRng::new(1234);
+    for m in [1, 8] {
+        for k in [65, 257, 576] {
+            let a = NdTensor::<f32, 2>::rand([m, k], &mut rng);
+            let b = NdTensor::<f32, 2>::rand([k, 33], &mut rng);
+            let transposed = b.transposed().to_tensor();
+            for b in [b.view(), transposed.transposed()] {
+                let expected = run_matmul(a.view(), b, None, Some(&reference)).unwrap();
+                for gemm in all_gemms::<f32, f32, f32>() {
+                    let actual = run_matmul(a.view(), b, None, Some(&gemm)).unwrap();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_gemm_f32() -> Result<(), Box<dyn Error>> {
     for gemm in all_gemms::<f32, f32, f32>() {
         test_gemm_various_input_sizes(Some(&gemm), None, None)?;
@@ -427,6 +475,55 @@ fn test_gemm_u8i8_i32() -> Result<(), Box<dyn Error>> {
         test_gemm_various_input_sizes(Some(&gemm), None, Some(&mut || rng.next()))?;
     }
     Ok(())
+}
+
+#[test]
+fn test_gemm_u8i8_i32_full_range() {
+    for gemm in all_gemms::<u8, i8, i32>() {
+        for (m, n, k) in [(1, 19, 4), (6, 16, 9), (7, 33, 1029)] {
+            let a = NdTensor::from_data([m, k], vec![255; m * k]);
+            let b = NdTensor::from_data(
+                [k, n],
+                (0..k * n)
+                    .map(|i| if i % n % 2 == 0 { 127 } else { -128 })
+                    .collect::<Vec<i8>>(),
+            );
+            for (a_zero, b_zero) in [(0, 0), (128, -4)] {
+                let a_zeros = vec![a_zero; m];
+                let b_zeros = vec![b_zero; n];
+                let result = run_matmul(
+                    a.view(),
+                    b.view(),
+                    Some(GemmOpts {
+                        a_quant: Some(QuantParams {
+                            zero_point: &a_zeros,
+                        }),
+                        b_quant: Some(QuantParams {
+                            zero_point: &b_zeros,
+                        }),
+                        ..Default::default()
+                    }),
+                    Some(&gemm),
+                )
+                .unwrap();
+                for r in 0..m {
+                    for c in 0..n {
+                        let expected: i32 = (0..k)
+                            .map(|depth| {
+                                (i32::from(a[[r, depth]]) - i32::from(a_zero))
+                                    * (i32::from(b[[depth, c]]) - i32::from(b_zero))
+                            })
+                            .sum();
+                        assert_eq!(
+                            result[[r, c]],
+                            expected,
+                            "full-range GEMM at ({r}, {c}), shape ({m}, {n}, {k})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1037,7 +1134,7 @@ fn test_gemm_f32_with_block_quantized_rhs() {
             block_size,
         } = case;
 
-        let n_bits = 4 as u8;
+        let n_bits = 4_u8;
         let elements_per_byte = 8 / n_bits.as_usize();
         let block_bytes = block_size / elements_per_byte;
 
@@ -1351,8 +1448,7 @@ where
         //   `fma_units` is 2. For a 3.4Ghz CPU this would give a max
         //   theoretical peak of 3.4 * 8 * 2 * 2 = 108.8 GFLOPS.
 
-        let flops =
-            (2 * m as u64 * n as u64 * k as u64 * iters as u64) as f32 / duration.as_secs_f32();
+        let flops = (2 * m as u64 * n as u64 * k as u64 * iters) as f32 / duration.as_secs_f32();
         let gflops = flops / (10f32).powi(9);
         let duration_ms = duration.as_secs_f64() * 1000.0;
 
